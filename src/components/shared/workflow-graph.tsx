@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   MarkerType,
@@ -22,6 +22,7 @@ import { buildWorkflowEdges } from '../../lib/epic-graph';
 import { useGraphAnalysis } from '../../hooks/use-graph-analysis';
 import { identifyTransitiveEdges } from '../../lib/graph-view';
 import { GraphNodeCard, type GraphNodeData } from '../graph/graph-node-card';
+import { CompactGraphNodeCard } from '../graph/compact-graph-node';
 import { OffsetEdge } from '../graph/offset-edge';
 
 export interface WorkflowGraphProps {
@@ -33,6 +34,19 @@ export interface WorkflowGraphProps {
   onViewTelemetry?: (id: string) => void;
   className?: string;
   hideClosed?: boolean;
+  compact?: boolean;
+  light?: boolean;
+  fitPadding?: number;
+  /** Never shrink below this zoom on fit; keeps compact nodes readable. */
+  fitMinZoom?: number;
+  /** Fit the selected node's chain whenever the selection changes. */
+  fitToSelection?: boolean;
+  /** Include downstream dependents in the focused chain (default: blockers only). */
+  focusIncludesDependents?: boolean;
+  /** Increment to request a fit-to-screen of the whole graph. */
+  fitAllRequest?: number;
+  /** Increment to request a fit of the selected chain (or all when unfocused). */
+  fitFocusRequest?: number;
   archetypes?: AgentArchetype[];
   assignMode?: boolean;
   swarmId?: string;
@@ -49,7 +63,10 @@ function layoutDagre(
   edges: Edge[],
   direction: LayoutDirection,
   density: LayoutDensity,
+  compact: boolean,
 ): Node<GraphNodeData>[] {
+  const nodeWidth = compact ? 480 : NODE_WIDTH;
+  const nodeHeight = compact ? 132 : NODE_HEIGHT;
   const dagreGraph = new dagre.graphlib.Graph();
   dagreGraph.setDefaultEdgeLabel(() => ({}));
   dagreGraph.setGraph({
@@ -59,7 +76,7 @@ function layoutDagre(
   });
 
   for (const node of nodes) {
-    dagreGraph.setNode(node.id, { width: NODE_WIDTH, height: NODE_HEIGHT });
+    dagreGraph.setNode(node.id, { width: nodeWidth, height: nodeHeight });
   }
 
   for (const edge of edges) {
@@ -73,8 +90,8 @@ function layoutDagre(
     return {
       ...node,
       position: {
-        x: nodeWithPosition.x - NODE_WIDTH / 2,
-        y: nodeWithPosition.y - NODE_HEIGHT / 2,
+        x: nodeWithPosition.x - nodeWidth / 2,
+        y: nodeWithPosition.y - nodeHeight / 2,
       },
     };
   });
@@ -89,6 +106,14 @@ function WorkflowGraphInner({
   onViewTelemetry,
   className = '',
   hideClosed = false,
+  compact = false,
+  light = false,
+  fitPadding = 0.3,
+  fitMinZoom = 0.3,
+  fitToSelection = false,
+  focusIncludesDependents = false,
+  fitAllRequest = 0,
+  fitFocusRequest = 0,
   archetypes = [],
   assignMode = false,
 }: WorkflowGraphProps) {
@@ -107,6 +132,34 @@ function WorkflowGraphInner({
     blockerAnalysis,
     chainNodeIds,
   } = useGraphAnalysis(beads, 'workflow', selectedId);
+
+  // The focused chain is the selected bead plus its blocker chain. The embed
+  // additionally wants downstream dependents so "fit selected" frames the
+  // whole impact path; other graph consumers keep the upstream-only default.
+  const focusChainNodeIds = useMemo(() => {
+    if (!selectedId) {
+      return chainNodeIds;
+    }
+    const ids = new Set<string>(chainNodeIds);
+    ids.add(selectedId);
+    if (!focusIncludesDependents) {
+      return ids;
+    }
+    const queue = [selectedId];
+    while (queue.length > 0) {
+      const current = queue.shift() as string;
+      const adjacency = graphModel.adjacency[current];
+      if (!adjacency) continue;
+      for (const edge of adjacency.outgoing) {
+        if (edge.type !== 'blocks' || ids.has(edge.target)) {
+          continue;
+        }
+        ids.add(edge.target);
+        queue.push(edge.target);
+      }
+    }
+    return ids;
+  }, [chainNodeIds, selectedId, focusIncludesDependents, graphModel.adjacency]);
 
   const transitiveEdges = useMemo(() => identifyTransitiveEdges(graphModel), [graphModel]);
 
@@ -141,7 +194,7 @@ function WorkflowGraphInner({
           blocks: signalById.get(issue.id)?.blocks ?? 0,
           isActionable: actionableNodeIds.has(issue.id),
           isCycleNode: cycleNodeIdSet.has(issue.id),
-          isDimmed: selectedId ? !chainNodeIds.has(issue.id) : false,
+          isDimmed: selectedId ? !focusChainNodeIds.has(issue.id) : false,
           blockerTooltipLines: blockerTooltipMap.get(issue.id) ?? [],
           assignee: issue.assignee,
           archetype: matchedArchetype,
@@ -155,6 +208,9 @@ function WorkflowGraphInner({
           onViewTelemetry: onViewTelemetry,
         },
         position: { x: 0, y: 0 },
+        // Keep ReactFlow's selection ring in sync with the controlled focus so
+        // clearing focus (Esc / Clear focus) also clears the node ring.
+        selected: selectedId ? issue.id === selectedId : false,
         sourcePosition,
         targetPosition,
         type: 'flowNode',
@@ -288,16 +344,16 @@ function WorkflowGraphInner({
     }
 
     return {
-      nodes: layoutDagre(baseNodes, graphEdges, layoutDirection, layoutDensity),
+      nodes: layoutDagre(baseNodes, graphEdges, layoutDirection, layoutDensity, compact),
       edges: graphEdges,
     };
-  }, [transitiveEdges, beads, hideClosed, selectedId, signalById, actionableNodeIds, cycleNodeIdSet, chainNodeIds, blockerTooltipMap, archetypes, assignMode, onSelect, onViewInSocial, onAssignMode, onViewTelemetry, layoutDirection, layoutDensity, showHierarchy]);
+  }, [transitiveEdges, beads, hideClosed, selectedId, signalById, actionableNodeIds, cycleNodeIdSet, focusChainNodeIds, blockerTooltipMap, archetypes, assignMode, onSelect, onViewInSocial, onAssignMode, onViewTelemetry, layoutDirection, layoutDensity, showHierarchy, compact]);
 
   const nodeTypes: NodeTypes = useMemo(
     () => ({
-      flowNode: GraphNodeCard as NodeTypes['flowNode'],
+      flowNode: (compact ? CompactGraphNodeCard : GraphNodeCard) as NodeTypes['flowNode'],
     }),
-    [],
+    [compact],
   );
 
   const edgeTypes = useMemo(
@@ -325,18 +381,74 @@ function WorkflowGraphInner({
 
   useEffect(() => {
     const timeout = setTimeout(() => {
-      fitView({ padding: 0.3, duration: 200 });
+      fitView({ padding: fitPadding, minZoom: fitMinZoom, duration: 200 });
     }, 50);
     return () => clearTimeout(timeout);
-  }, [fitView, flowModel.nodes.length, layoutDirection, layoutDensity]);
+  }, [fitView, flowModel.nodes.length, layoutDirection, layoutDensity, fitPadding, fitMinZoom]);
+
+  const fitCollection = useCallback(
+    (ids?: ReadonlySet<string>) => {
+      const nodes = ids
+        ? flowModel.nodes
+            .filter((node) => ids.has(node.id))
+            .map((node) => ({ id: node.id }))
+        : [];
+      fitView({
+        padding: fitPadding,
+        minZoom: fitMinZoom,
+        duration: 240,
+        ...(nodes.length > 0 ? { nodes } : {}),
+      });
+    },
+    [fitView, flowModel.nodes, fitPadding, fitMinZoom],
+  );
 
   const handleFitToScreen = useCallback(() => {
-    fitView({ padding: 0.24, duration: 240 });
-  }, [fitView]);
+    fitCollection();
+  }, [fitCollection]);
+
+  const handleFitToSelection = useCallback(() => {
+    fitCollection(focusChainNodeIds);
+  }, [fitCollection, focusChainNodeIds]);
+
+  // Embed opt-in: clicking a node dims unrelated beads and frames the
+  // selected blocker/dependent chain. Default false keeps existing behavior.
+  useEffect(() => {
+    if (!fitToSelection) {
+      return;
+    }
+    const timeout = setTimeout(() => {
+      if (selectedId) {
+        handleFitToSelection();
+      } else {
+        handleFitToScreen();
+      }
+    }, 60);
+    return () => clearTimeout(timeout);
+  }, [fitToSelection, selectedId, handleFitToSelection, handleFitToScreen]);
+
+  // External "Fit" / "Focus selected" buttons live in the embed header.
+  const fitAllRequestRef = useRef(fitAllRequest);
+  useEffect(() => {
+    if (fitAllRequestRef.current === fitAllRequest) {
+      return;
+    }
+    fitAllRequestRef.current = fitAllRequest;
+    handleFitToScreen();
+  }, [fitAllRequest, handleFitToScreen]);
+
+  const fitFocusRequestRef = useRef(fitFocusRequest);
+  useEffect(() => {
+    if (fitFocusRequestRef.current === fitFocusRequest) {
+      return;
+    }
+    fitFocusRequestRef.current = fitFocusRequest;
+    handleFitToSelection();
+  }, [fitFocusRequest, handleFitToSelection]);
 
   return (
-    <div className={`relative h-full min-h-[24rem] overflow-hidden rounded-2xl border border-white/5 bg-[radial-gradient(circle_at_50%_50%,rgba(15,23,42,0.4),rgba(5,8,15,0.8))] shadow-inner ${className}`}>
-      <div className="workflow-graph-legend absolute left-3 top-3 z-10 flex flex-wrap items-center gap-3 rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2 backdrop-blur-sm">
+    <div className={`relative h-full min-h-[24rem] overflow-hidden rounded-2xl border shadow-inner ${light ? 'border-[var(--border-subtle)] bg-[var(--surface-secondary)]' : 'border-white/5 bg-[radial-gradient(circle_at_50%_50%,rgba(15,23,42,0.4),rgba(5,8,15,0.8))]'} ${className}`}>
+      <div className={`workflow-graph-legend absolute left-3 top-3 z-10 flex flex-wrap items-center gap-3 rounded-xl border px-3 py-2 backdrop-blur-sm ${light ? 'border-[var(--border-subtle)] bg-[var(--surface-elevated)]' : 'border-white/5 bg-white/[0.02]'}`}>
         <p className="text-[10px] text-text-muted/60">
           <span className="font-bold uppercase tracking-[0.15em]">Legend</span>{' '}
           {!hideClosed ? (
@@ -357,7 +469,7 @@ function WorkflowGraphInner({
           </p>
         ) : null}
       </div>
-      <div className="absolute right-3 top-3 z-10 flex flex-wrap items-center gap-2">
+      <div className="workflow-graph-controls absolute right-3 top-3 z-10 flex flex-wrap items-center gap-2">
         <div className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-tertiary)] p-1">
           <button
             type="button"
@@ -429,7 +541,7 @@ function WorkflowGraphInner({
         defaultEdgeOptions={defaultEdgeOptions}
         proOptions={{ hideAttribution: true }}
         fitView
-        fitViewOptions={{ padding: 0.3 }}
+        fitViewOptions={{ padding: 0.3, minZoom: fitMinZoom }}
         minZoom={0.3}
         maxZoom={1.5}
         // translateExtent removed for unlimited panning
